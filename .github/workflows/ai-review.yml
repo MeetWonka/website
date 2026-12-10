@@ -1,0 +1,165 @@
+name: AI review
+
+# Reviews pull requests opened by anyone other than the repo owner.
+# Findings are classified as blockers / should-fix / nits.
+# - blockers or should-fix > 0 -> check "review" fails, merge blocked.
+# - otherwise                   -> check passes and the bot asks the PR author (in English) to test
+#                                  the Vercel preview and comment `/preview-ok` to authorize the merge
+#                                  (see preview-confirm.yml).
+# Every new push resets the "preview-confirmed" status to pending.
+#
+# LLM calls go through Requesty (Anthropic-compatible endpoint).
+# Required secret:   REQUESTY_API_KEY
+# Optional variable: AI_REVIEW_MODEL (Requesty model id)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  statuses: write
+  deployments: read
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  OWNER_LOGIN: Caezarr
+  CONFIRM_CONTEXT: preview-confirmed
+
+jobs:
+  # The owner's own PRs need no review nor preview confirmation.
+  owner:
+    if: github.event.pull_request.user.login == 'Caezarr'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark preview as confirmed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            -f state=success -f context="$CONFIRM_CONTEXT" \
+            -f description="Owner PR: no preview confirmation needed"
+
+  review:
+    # A skipped job counts as passing for required checks.
+    if: github.event.pull_request.user.login != 'Caezarr' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Reset preview confirmation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            -f state=pending -f context="$CONFIRM_CONTEXT" \
+            -f description="Waiting for AI review, then the author's /preview-ok"
+          gh pr merge "$PR" --disable-auto --repo "$GITHUB_REPOSITORY" || true
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: claude
+        uses: anthropics/claude-code-action@v1
+        env:
+          ANTHROPIC_BASE_URL: https://router.requesty.ai
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.REQUESTY_API_KEY }}
+        with:
+          anthropic_api_key: ${{ secrets.REQUESTY_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            You are reviewing pull request #${{ github.event.pull_request.number }} on ${{ github.repository }}
+            ("${{ github.event.pull_request.title }}" by @${{ github.event.pull_request.user.login }}).
+            Write everything in English.
+
+            1. Read CLAUDE.md first: its rules (i18n EN/FR/NL, localizeHref, PageLayout locale,
+               French booking calendar, cookie consent categories, design system) are review criteria.
+            2. Read the diff with `gh pr diff ${{ github.event.pull_request.number }}` and open the
+               touched files for context.
+            3. Classify every finding:
+               - BLOCKER: broken build/types, runtime bug, broken page or route, security or data leak
+                 (leads, tokens), tracking firing without consent, broken SEO (canonical, hreflang,
+                 sitemap, redirects).
+               - SHOULD_FIX: real problem to fix before merge: missing FR/NL translation or locale
+                 handling, design-system violation, accessibility issue, wrong or inconsistent copy,
+                 meaningful performance regression.
+               - NIT: style, naming, optional polish.
+               Only report real, verified problems. No praise, no summary of the diff.
+            4. Leave inline comments on the exact lines for blockers and should-fix items.
+            5. Post ONE summary comment with `gh pr comment` in this format:
+               ## AI review
+               ### 🔴 Blockers (n)
+               ### 🟠 Should-fix (n)
+               ### 🟡 Nits (n)
+               Each item: `path:line` — problem — suggested fix. Write "None" for empty sections.
+               Do not write any next steps: a follow-up comment handles them.
+            6. Return the counts as structured output.
+          claude_args: |
+            --model ${{ vars.AI_REVIEW_MODEL || 'anthropic/claude-sonnet-5-5' }}
+            --max-turns 40
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Read,Grep,Glob"
+            --json-schema '{"type":"object","properties":{"blockers":{"type":"integer","minimum":0},"should_fix":{"type":"integer","minimum":0},"nits":{"type":"integer","minimum":0}},"required":["blockers","should_fix","nits"]}'
+
+      - name: Gate merge and tell the author what to do
+        env:
+          RESULT: ${{ steps.claude.outputs.structured_output }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "$RESULT" ]; then
+            echo "::error::Review produced no structured result"
+            exit 1
+          fi
+          blockers=$(echo "$RESULT" | jq -r '.blockers')
+          should_fix=$(echo "$RESULT" | jq -r '.should_fix')
+          nits=$(echo "$RESULT" | jq -r '.nits')
+          echo "### AI review: $blockers blocker(s), $should_fix should-fix, $nits nit(s)" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$blockers" -gt 0 ] || [ "$should_fix" -gt 0 ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+              -f state=pending -f context="$CONFIRM_CONTEXT" \
+              -f description="Fix blockers and should-fix items first"
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "@$AUTHOR this PR **cannot be merged yet**: the AI review found **$blockers blocker(s)** and **$should_fix should-fix item(s)**.
+
+          Please fix them and push again. A new review runs automatically on every push."
+            echo "::error::$blockers blocker(s) and $should_fix should-fix item(s): merge blocked"
+            exit 1
+          fi
+
+          # Clean review: find the Vercel preview URL for this commit (wait up to 10 min).
+          preview=""
+          for i in $(seq 1 40); do
+            preview=$(gh api "repos/$GITHUB_REPOSITORY/deployments?sha=$SHA" --jq '.[] | select(.environment | test("website"; "i")) | select(.environment | test("design-system"; "i") | not) | .statuses_url' \
+              | while read -r url; do gh api "$url" --jq '[.[] | select(.state == "success")][0].environment_url // empty'; done | head -n1)
+            [ -n "$preview" ] && break
+            sleep 15
+          done
+          [ -z "$preview" ] && preview="(not ready yet: use the Vercel link in the Vercel bot comment above)"
+
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            -f state=pending -f context="$CONFIRM_CONTEXT" \
+            -f description="Waiting for @$AUTHOR to test the preview and comment /preview-ok"
+
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "@$AUTHOR ✅ The AI review found **no blockers and no should-fix items**$( [ "$nits" -gt 0 ] && echo " (only $nits optional nit(s))" ).
+
+          **Your turn — this PR will not merge until you do this:**
+          1. Open the Vercel preview: $preview
+          2. Check your changes there: every page you touched, on desktop and mobile, in EN / FR / NL if relevant.
+          3. If everything works, comment exactly:
+
+          \`\`\`
+          /preview-ok
+          \`\`\`
+
+          This authorizes the merge: the PR is then squash-merged automatically.
+          If you push new commits, the review runs again and you will have to confirm the preview again."

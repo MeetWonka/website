@@ -1,0 +1,63 @@
+name: Preview confirmation
+
+# The PR author comments `/preview-ok` after testing the Vercel preview.
+# If the AI review passed on the current commit, this sets the required
+# "preview-confirmed" status to success and arms auto-merge (squash).
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  statuses: write
+  checks: read
+
+concurrency:
+  group: preview-confirm-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+env:
+  CONFIRM_CONTEXT: preview-confirmed
+
+jobs:
+  confirm:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/preview-ok')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Authorize merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.issue.number }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+        run: |
+          reply() { gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "$1"; }
+
+          if [ "$COMMENTER" != "$AUTHOR" ]; then
+            reply "@$COMMENTER only the PR author (@$AUTHOR) can confirm the preview with \`/preview-ok\`."
+            exit 0
+          fi
+
+          SHA=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)
+          review=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=review" \
+            --jq '[.check_runs[] | select(.app.slug == "github-actions")] | sort_by(.started_at) | last | "\(.status) \(.conclusion)"')
+
+          case "$review" in
+            "completed success") ;;
+            "completed "*)
+              reply "@$AUTHOR the AI review did not pass on the latest commit (\`${SHA:0:7}\`). Fix the blockers and should-fix items, push, and confirm the preview again once the review is green."
+              exit 0 ;;
+            *)
+              reply "@$AUTHOR the AI review is still running on the latest commit (\`${SHA:0:7}\`). Wait for the review comment, then comment \`/preview-ok\` again."
+              exit 0 ;;
+          esac
+
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            -f state=success -f context="$CONFIRM_CONTEXT" \
+            -f description="Preview checked by @$AUTHOR"
+
+          gh pr merge "$PR" --auto --squash --repo "$GITHUB_REPOSITORY"
+          reply "✅ Preview confirmed by @$AUTHOR on \`${SHA:0:7}\`. **Merge authorized**: the PR will be squash-merged as soon as the remaining checks pass."
